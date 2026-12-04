@@ -6,7 +6,7 @@
 - **FreePBX**: Version 16+ with Asterisk 21+
 - **Python**: 3.9+
 - **MySQL**: 8.0+ or MariaDB 10.5+
-- **Node.js**: 18+ (for frontend)
+- **Node.js**: 22+ (for frontend)
 
 ## Part 1: Database Setup
 
@@ -112,14 +112,10 @@ Update the following:
 python main.py
 ```
 
-Visit `http://localhost:8000` - you should see:
-```json
-{
-  "status": "online",
-  "service": "AI Call Center",
-  "active_calls": 0
-}
-```
+Visit `http://localhost:8000/health/live` to check process liveness. It returns
+`{"status":"alive"}` and does not verify database or ARI. `/health/ready` checks
+both databases and ARI. Both health endpoints are unauthenticated, so restrict
+network access. The root and call-management APIs require `OPERATOR_API_TOKEN`.
 
 ### 2.6 Setup as Systemd Service
 
@@ -218,15 +214,22 @@ Should return JSON with Asterisk info.
 
 ## Part 4: Frontend Dashboard Setup
 
+> Do not expose this configuration publicly as-is: operator access uses only a
+> shared token and does not provide per-user roles. Add access controls, TLS and production
+> secrets before deployment. The Nginx example is illustrative. CORS defaults
+> to no cross-origin access; set `CORS_ORIGINS` in the backend process environment
+> to comma-separated exact dashboard origins if needed. CORS does not secure
+> WebSockets or replace authentication.
+
 ### 4.1 Install Node.js
 
 ```bash
 # Ubuntu
-curl -fsSL https://deb.nodesource.com/setup_18.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install nodejs -y
 
 # CentOS
-curl -fsSL https://rpm.nodesource.com/setup_18.x | sudo bash -
+curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
 sudo dnf install nodejs -y
 ```
 
@@ -234,7 +237,7 @@ sudo dnf install nodejs -y
 
 ```bash
 cd ../  # Back to project root
-npm install
+npm ci
 npm run build
 ```
 
@@ -320,10 +323,8 @@ sudo tail -f /var/log/nginx/error.log
 
 Visit your frontend dashboard at `http://your-domain.com`
 
-Or API:
-```bash
-curl http://localhost:8000/calls/active
-```
+The active-calls API requires the operator bearer token. Use a secure client;
+never place the token in a URL, shell history or a committed script.
 
 ## Part 7: Production Optimizations
 

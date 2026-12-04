@@ -4,7 +4,7 @@ Database module for Radius and custom database operations
 import aiomysql
 import logging
 from typing import Optional, Dict, Any, List
-from datetime import datetime
+from uuid import uuid4
 import os
 
 logger = logging.getLogger(__name__)
@@ -56,19 +56,30 @@ class Database:
             # Initialize app tables
             await self.init_tables()
             
-        except Exception as e:
-            logger.error(f"Database connection error: {e}")
+        except BaseException:
+            # Startup may fail or be cancelled after only one pool was created.
+            await self.disconnect()
             raise
     
     async def disconnect(self):
-        """Close database connections"""
-        if self.radius_pool:
-            self.radius_pool.close()
-            await self.radius_pool.wait_closed()
-        if self.app_pool:
-            self.app_pool.close()
-            await self.app_pool.wait_closed()
+        """Close any pools that were created, including after partial startup."""
+        pools = [pool for pool in (self.radius_pool, self.app_pool) if pool is not None]
+        self.radius_pool = None
+        self.app_pool = None
+        for pool in pools:
+            pool.close()
+        for pool in pools:
+            await pool.wait_closed()
     
+    async def check_connections(self):
+        """Verify both database pools can execute a simple query."""
+        for pool in (self.radius_pool, self.app_pool):
+            if pool is None:
+                raise RuntimeError("Database pool is not initialized")
+            async with pool.acquire() as conn:
+                async with conn.cursor() as cursor:
+                    await cursor.execute("SELECT 1")
+
     async def init_tables(self):
         """Initialize application database tables"""
         async with self.app_pool.acquire() as conn:
@@ -79,7 +90,7 @@ class Database:
                         id INT AUTO_INCREMENT PRIMARY KEY,
                         ticket_number VARCHAR(50) UNIQUE NOT NULL,
                         caller_id VARCHAR(20) NOT NULL,
-                        user_id INT NULL,
+                        user_id VARCHAR(64) NULL,
                         issue VARCHAR(255) NOT NULL,
                         description TEXT,
                         priority ENUM('low', 'medium', 'high', 'critical') DEFAULT 'medium',
@@ -112,7 +123,7 @@ class Database:
                     CREATE TABLE IF NOT EXISTS appointments (
                         id INT AUTO_INCREMENT PRIMARY KEY,
                         caller_id VARCHAR(20) NOT NULL,
-                        user_id INT NULL,
+                        user_id VARCHAR(64) NULL,
                         appointment_date DATE NOT NULL,
                         time_slot VARCHAR(20) NOT NULL,
                         purpose VARCHAR(255),
@@ -130,7 +141,7 @@ class Database:
                         id INT AUTO_INCREMENT PRIMARY KEY,
                         channel_id VARCHAR(100) NOT NULL,
                         caller_id VARCHAR(20) NOT NULL,
-                        user_id INT NULL,
+                        user_id VARCHAR(64) NULL,
                         start_time TIMESTAMP NOT NULL,
                         end_time TIMESTAMP NULL,
                         duration INT NULL,
@@ -216,8 +227,8 @@ class Database:
                     return None
                     
         except Exception as e:
-            logger.error(f"Error querying user by phone: {e}")
-            return None
+            logger.error("Customer lookup failed (%s)", type(e).__name__)
+            raise RuntimeError("Customer lookup unavailable") from e
     
     async def get_billing_info(self, phone: str) -> Optional[Dict[str, Any]]:
         """Get billing information for user"""
@@ -242,8 +253,8 @@ class Database:
                     return result
                     
         except Exception as e:
-            logger.error(f"Error fetching billing info: {e}")
-            return None
+            logger.error("Billing lookup failed (%s)", type(e).__name__)
+            raise RuntimeError("Billing lookup unavailable") from e
     
     async def create_ticket(self, caller_id: str, issue: str, description: str = "", priority: str = "medium") -> str:
         """Create support ticket"""
@@ -251,11 +262,10 @@ class Database:
             async with self.app_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
                     # Generate ticket number
-                    ticket_number = f"TKT-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+                    ticket_number = f"TKT-{uuid4().hex}"
                     
-                    # Get user_id if exists
-                    user = await self.get_user_by_phone(caller_id)
-                    user_id = user.get("username") if user else None
+                    # Caller ID is not identity verification; never auto-link accounts.
+                    user_id = None
                     
                     await cursor.execute("""
                         INSERT INTO tickets 
@@ -294,9 +304,8 @@ class Database:
         try:
             async with self.app_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
-                    # Get user_id if exists
-                    user = await self.get_user_by_phone(caller_id)
-                    user_id = user.get("username") if user else None
+                    # Caller ID is not identity verification; never auto-link accounts.
+                    user_id = None
                     
                     await cursor.execute("""
                         INSERT INTO appointments 
@@ -317,8 +326,8 @@ class Database:
         try:
             async with self.app_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
-                    user = await self.get_user_by_phone(caller_id)
-                    user_id = user.get("username") if user else None
+                    # Caller ID is not identity verification; never auto-link accounts.
+                    user_id = None
                     
                     await cursor.execute("""
                         INSERT INTO call_logs 

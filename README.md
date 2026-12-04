@@ -7,11 +7,11 @@ A complete Full Stack AI-powered call center system that automates customer supp
 ### Core Capabilities
 - **Automated Call Handling**: Routes calls from FreePBX to AI via ARI (Asterisk REST Interface)
 - **Real-time Voice AI**: Converts speech to text (Whisper), processes with GPT-4o, and responds with natural TTS
-- **Intelligent Customer Recognition**: Queries Radius database to identify existing customers vs new leads
+- **Caller Privacy**: Does not link callers to Radius accounts based only on caller ID
 - **Automatic Ticket Creation**: AI creates support tickets for issues like "slow internet" or "no connection"
 - **Lead Generation**: Automatically registers new potential customers with their information
 - **Appointment Scheduling**: Books technician visits based on customer requests
-- **Billing Information**: Fetches and communicates due dates and payment status
+- **Billing Requests**: Directs callers to the accounts team; billing disclosure is disabled until identity verification is implemented
 - **Ultra-Low Latency**: <1.5 seconds response time with WebSocket audio streaming
 
 ### Tech Stack
@@ -59,7 +59,7 @@ A complete Full Stack AI-powered call center system that automates customer supp
 - FreePBX 16+ with Asterisk 21+
 - Python 3.9+
 - MySQL 8.0+ or MariaDB 10.5+
-- Node.js 18+
+- Node.js 22+
 - OpenAI API Key
 
 ### 1. Database Setup
@@ -117,13 +117,26 @@ asterisk -rx "dialplan reload"
 
 ```bash
 # Install dependencies
-npm install
+npm ci
 
 # Run development server
 npm run dev
 ```
 
-Visit `http://localhost:5173` to see the dashboard.
+Visit `http://localhost:3000` to see the dashboard. During development, Vite
+proxies `/api` to `http://127.0.0.1:8000`; set `API_PROXY_TARGET` when the
+backend is elsewhere. For production, configure a same-origin reverse proxy to
+strip `/api` and forward requests to the backend, or set `VITE_API_URL` at
+build time to a trusted, browser-reachable backend URL. Configure a distinct
+`OPERATOR_API_TOKEN` of at least 32 random bytes in the backend process environment
+and enter it on the dashboard over HTTPS; the token is kept only in page memory.
+Protect the backend and proxy as described in the project assessment. Unavailable metrics show a
+dash rather than demo numbers. For a separately hosted dashboard, set the backend
+process environment variable `CORS_ORIGINS` to a comma-separated list of exact
+browser origins (for example `https://dashboard.example.com`). It defaults to
+an empty list; `*` is rejected. The backend reads process environment variables;
+a `.env` file must be loaded by your process manager or shell. CORS does not
+provide authentication or protect WebSockets.
 
 ## 📞 How It Works
 
@@ -132,10 +145,9 @@ Visit `http://localhost:5173` to see the dashboard.
 1. **Call Arrives**: Customer dials your ISP support number
 2. **FreePBX Routes**: Dialplan sends call to Stasis app `ai-call-center`
 3. **ARI Bridge**: Python backend receives call via WebSocket
-4. **Caller ID Lookup**: System queries Radius database using phone number
-5. **AI Greeting**:
-   - **Existing Customer**: "Namaste [Name], I see your [Plan] is active. How can I help?"
-   - **New Lead**: "Welcome to our ISP. Would you like to check our plans?"
+4. **Caller ID**: The number is recorded as unverified; it is not used to link an account
+5. **AI Greeting**: Uses the same generic greeting for all callers; account
+   details are not injected into the AI prompt.
 6. **Real-time Conversation**:
    - Customer speaks → Whisper STT → GPT-4o processes → TTS responds
    - Latency < 1.5 seconds
@@ -143,7 +155,7 @@ Visit `http://localhost:5173` to see the dashboard.
    - Creates support ticket for reported issues
    - Registers leads with contact information
    - Schedules technician appointments
-   - Provides billing information
+   - Directs billing requests to the accounts team for identity verification
 8. **Call Logging**: Full transcript and actions stored in database
 
 ### AI Function Calling
@@ -187,6 +199,8 @@ The AI uses OpenAI's function calling to execute actions:
 ```
 
 #### 4. Check Billing
+
+This action does not fetch or disclose billing details; it directs callers to the accounts team.
 ```json
 {
   "name": "check_billing",
@@ -350,15 +364,13 @@ Dial `*888` from an internal FreePBX extension to test the AI system.
 ### API Endpoints
 
 ```bash
-# Health check
-curl http://localhost:8000/
-
-# Active calls
-curl http://localhost:8000/calls/active
-
-# Hangup a call
-curl -X POST http://localhost:8000/calls/{channel_id}/hangup
+# Process liveness (unauthenticated; restrict network exposure)
+curl http://localhost:8000/health/live
 ```
+
+The `/`, `/calls/active`, and `/calls/{channel_id}/hangup` HTTP endpoints require
+`Authorization: Bearer` with the configured operator token. Never put credentials
+in URLs, committed scripts or shell history. Health endpoints remain unauthenticated.
 
 ### Database Queries
 
@@ -440,7 +452,7 @@ See [DEPLOYMENT.md](backend/DEPLOYMENT.md) for complete production setup includi
 - FreePBX 16+ with Asterisk 21+
 - Python 3.9+
 - MySQL 8.0+ / MariaDB 10.5+
-- Node.js 18+
+- Node.js 22+
 
 ## 🤝 Contributing
 
@@ -465,3 +477,26 @@ This project is provided as-is for ISP automation purposes.
 ---
 
 **Built for ISPs who want to automate customer support while maintaining high quality service** 🚀
+
+## Version control and CI
+
+GitHub Actions checks frontend types and tests, builds the frontend, and runs
+backend syntax and unit checks on pushes and pull requests. See [versioning and deployment](docs/versioning-and-deployment.md)
+for feature-wise changes, release tracking, rollback guidance and CI limitations.
+Deployment is not automated until a hosting target is configured.
+
+### Health checks
+
+`GET /health/live` checks process liveness; `GET /health/ready` checks both
+databases and the current worker's ARI connection, returning 503 if unavailable.
+It does not verify OpenAI or end-to-end calls. See
+[project assessment](docs/project-assessment.md#health-endpoints) for limits.
+
+### Audio WebSocket security
+
+Audio WebSocket requests are disabled unless `AUDIO_WS_TOKEN` is configured and
+a trusted client sends the matching bearer token. The existing Asterisk external
+media path is not a compatible authenticated adapter; audio integration remains
+incomplete. See [audio WebSocket access](docs/project-assessment.md#audio-websocket-access)
+for security requirements and limitations. Operator HTTP endpoints have a separate
+shared token; see [operator access](docs/project-assessment.md#operator-http-access).
