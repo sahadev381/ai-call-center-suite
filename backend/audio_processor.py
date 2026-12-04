@@ -1,15 +1,11 @@
 """
 Audio Processor - STT using Whisper
 """
-import openai
-import os
+from openai import AsyncOpenAI
 import logging
 from io import BytesIO
-import tempfile
 
 logger = logging.getLogger(__name__)
-
-openai.api_key = os.getenv("OPENAI_API_KEY")
 
 class AudioProcessor:
     def __init__(self):
@@ -26,35 +22,21 @@ class AudioProcessor:
             Transcribed text
         """
         try:
-            # Whisper expects audio file, so we need to save temporarily
-            # In production, consider using a more efficient approach
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_audio:
-                # Write WAV header for 16kHz, 16-bit mono PCM
-                import wave
-                with wave.open(temp_audio.name, 'wb') as wav_file:
-                    wav_file.setnchannels(1)  # Mono
-                    wav_file.setsampwidth(2)  # 16-bit
-                    wav_file.setframerate(16000)  # 16kHz
-                    wav_file.writeframes(audio_data)
-                
-                # Transcribe with Whisper
-                with open(temp_audio.name, 'rb') as audio_file:
-                    transcript = await openai.Audio.atranscribe(
-                        model=self.whisper_model,
-                        file=audio_file,
-                        language="en"  # or "hi" for Hindi, "auto" for detection
-                    )
-                
-                # Clean up
-                os.unlink(temp_audio.name)
-                
-                text = transcript.get("text", "").strip()
-                
-                # Filter out silence/noise
-                if len(text) < 2:
-                    return ""
-                
-                return text
+            # Keep customer audio in memory rather than leaving files on disk.
+            wav_file = BytesIO(self.convert_to_wav(audio_data))
+            wav_file.name = "audio.wav"
+            async with AsyncOpenAI() as client:
+                transcript = await client.audio.transcriptions.create(
+                    model=self.whisper_model,
+                    file=wav_file,
+                    language="en"
+                )
+            text = transcript.text.strip()
+
+            # Filter out silence/noise
+            if len(text) < 2:
+                return ""
+            return text
                 
         except Exception as e:
             logger.error(f"Error in speech-to-text: {e}")

@@ -48,14 +48,8 @@ export default function Layout({ children }: LayoutProps) {
           })}
         </nav>
         
-        <div className="p-4 border-t border-border">
-          <div className="text-xs text-muted-foreground">
-            <p>Backend Status</p>
-            <div className="flex items-center mt-2">
-              <div className="w-2 h-2 rounded-full bg-green-500 mr-2"></div>
-              <span className="text-foreground">Online</span>
-            </div>
-          </div>
+        <div className="p-4 border-t border-border text-xs text-muted-foreground">
+          Connection status is shown on the dashboard.
         </div>
       </aside>
       
@@ -65,9 +59,7 @@ export default function Layout({ children }: LayoutProps) {
           <div className="text-sm text-muted-foreground">
             ISP AI Call Center Suite
           </div>
-          <div className="flex items-center gap-4">
-            <span className="text-sm text-muted-foreground">Admin</span>
-          </div>
+
         </header>
         
         <main className="flex-1 overflow-y-auto p-6">

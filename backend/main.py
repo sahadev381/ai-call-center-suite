@@ -2,10 +2,12 @@
 AI Call Center - FastAPI Backend with ARI Bridge
 Handles incoming calls from FreePBX via Asterisk REST Interface
 """
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 import asyncio
+import hmac
 import aiohttp
 import json
 import logging
@@ -16,6 +18,7 @@ from datetime import datetime
 from database import Database
 from ai_engine import AIEngine
 from audio_processor import AudioProcessor
+from action_validation import validate_action
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -34,36 +37,68 @@ audio_processor = AudioProcessor()
 
 # Active calls tracking
 active_calls: Dict[str, Dict[str, Any]] = {}
+# Tasks are tracked separately from active calls so shutdown can await cancellation.
+call_startup_tasks: Dict[str, asyncio.Task] = {}
+all_startup_tasks: set[asyncio.Task] = set()
+ari_connected = False
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
-    # Startup
     logger.info("Starting AI Call Center Backend...")
     await db.connect()
-    await start_ari_websocket()
-    yield
-    # Shutdown
-    logger.info("Shutting down AI Call Center Backend...")
-    await db.disconnect()
+    ari_task = None
+    try:
+        ari_task = await start_ari_websocket()
+        yield
+    finally:
+        logger.info("Shutting down AI Call Center Backend...")
+        try:
+            if ari_task is not None:
+                ari_task.cancel()
+                try:
+                    await ari_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            try:
+                tasks = list(all_startup_tasks)
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                for channel_id in list(active_calls):
+                    ai_engine.clear_conversation(channel_id)
+                active_calls.clear()
+            finally:
+                await db.disconnect()
 
 app = FastAPI(title="AI Call Center", version="1.0.0", lifespan=lifespan)
 
-# CORS middleware
+# Cross-origin access is opt-in. Same-origin requests do not require CORS.
+# CORS is not authentication and does not restrict non-browser clients or WebSockets.
+def parse_cors_origins(value: str) -> list[str]:
+    origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+    if "*" in origins:
+        raise ValueError("CORS_ORIGINS must contain explicit origins, not '*'")
+    return origins
+
+cors_origins = parse_cors_origins(os.getenv("CORS_ORIGINS", ""))
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 async def start_ari_websocket():
     """Start WebSocket connection to Asterisk ARI"""
-    asyncio.create_task(ari_event_handler())
+    return asyncio.create_task(ari_event_handler())
 
 async def ari_event_handler():
     """Handle ARI events from Asterisk"""
+    global ari_connected
     while True:
         try:
             auth = aiohttp.BasicAuth(ARI_USERNAME, ARI_PASSWORD)
@@ -71,6 +106,7 @@ async def ari_event_handler():
             
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(ws_url, auth=auth) as ws:
+                    ari_connected = True
                     logger.info(f"Connected to ARI WebSocket: {ws_url}")
                     
                     async for msg in ws:
@@ -83,7 +119,33 @@ async def ari_event_handler():
                             
         except Exception as e:
             logger.error(f"ARI WebSocket error: {e}")
-            await asyncio.sleep(5)  # Reconnect after 5 seconds
+        finally:
+            ari_connected = False
+        # Delay after errors and normal disconnects to avoid a tight reconnect loop.
+        await asyncio.sleep(5)
+
+async def initialize_call(call_id: str, caller_id: str, session: Dict[str, Any]):
+    """Run slow call setup without blocking the ARI event reader."""
+    try:
+        await answer_call(call_id)
+        if active_calls.get(call_id) is session:
+            await start_ai_conversation(call_id, caller_id)
+    except Exception:
+        logger.exception("Call setup failed for channel %s", call_id)
+
+
+def track_call_startup(call_id: str, caller_id: str, session: Dict[str, Any]):
+    task = asyncio.create_task(initialize_call(call_id, caller_id, session))
+    call_startup_tasks[call_id] = task
+    all_startup_tasks.add(task)
+
+    def remove_task(finished):
+        all_startup_tasks.discard(finished)
+        if call_startup_tasks.get(call_id) is finished:
+            call_startup_tasks.pop(call_id, None)
+
+    task.add_done_callback(remove_task)
+
 
 async def handle_ari_event(event: Dict[str, Any]):
     """Process ARI events"""
@@ -95,7 +157,10 @@ async def handle_ari_event(event: Dict[str, Any]):
         call_id = channel["id"]
         caller_id = channel.get("caller", {}).get("number", "Unknown")
         
-        logger.info(f"New call from {caller_id} - Channel: {call_id}")
+        if call_id in active_calls:
+            logger.warning("Ignoring duplicate start event for channel %s", call_id)
+            return
+        logger.info("New call received - Channel: %s", call_id)
         
         # Initialize call session
         active_calls[call_id] = {
@@ -105,11 +170,7 @@ async def handle_ari_event(event: Dict[str, Any]):
             "status": "active"
         }
         
-        # Answer the call
-        await answer_call(call_id)
-        
-        # Start AI conversation
-        await start_ai_conversation(call_id, caller_id)
+        track_call_startup(call_id, caller_id, active_calls[call_id])
         
     elif event_type == "StasisEnd":
         # Call ended
@@ -117,12 +178,16 @@ async def handle_ari_event(event: Dict[str, Any]):
         if channel_id in active_calls:
             logger.info(f"Call ended: {channel_id}")
             del active_calls[channel_id]
+        ai_engine.clear_conversation(channel_id)
+        task = call_startup_tasks.pop(channel_id, None)
+        if task is not None:
+            task.cancel()
             
     elif event_type == "ChannelDtmfReceived":
         # DTMF tone received
         channel_id = event["channel"]["id"]
-        digit = event.get("digit")
-        logger.info(f"DTMF received on {channel_id}: {digit}")
+        # DTMF can contain PINs or payment information; never log the digit.
+        logger.info("DTMF received on %s", channel_id)
 
 async def answer_call(channel_id: str):
     """Answer incoming call via ARI"""
@@ -142,34 +207,10 @@ async def answer_call(channel_id: str):
 async def start_ai_conversation(channel_id: str, caller_id: str):
     """Initialize AI conversation for the call"""
     try:
-        # Query Radius database for user info
-        user_info = await db.get_user_by_phone(caller_id)
-        
-        # Prepare AI context
-        if user_info:
-            # Existing user
-            greeting = (
-                f"Namaste {user_info['name']}, I see your {user_info['plan']} "
-                f"is {user_info['status']}. How can I help with your support?"
-            )
-            context = {
-                "user_type": "existing",
-                "user_info": user_info
-            }
-        else:
-            # New lead
-            greeting = (
-                "Welcome to our ISP. It seems you are new. "
-                "Would you like to check our plans?"
-            )
-            context = {
-                "user_type": "new_lead",
-                "user_info": None
-            }
-        
-        # Store context
-        active_calls[channel_id]["context"] = context
-        
+        # A phone number does not verify ownership of a customer account.
+        # Do not look up or infer a caller's account before greeting them.
+        greeting = "Namaste, welcome to our ISP support. How can I help you today?"
+
         # Play greeting via TTS
         await play_tts(channel_id, greeting)
         
@@ -177,7 +218,9 @@ async def start_ai_conversation(channel_id: str, caller_id: str):
         await start_audio_bridge(channel_id)
         
     except Exception as e:
-        logger.error(f"Error starting AI conversation: {e}")
+        logger.error("Error starting AI conversation (%s)", type(e).__name__)
+        if channel_id in active_calls:
+            await play_tts(channel_id, "Sorry, I cannot start your request right now. Please contact support.")
 
 async def play_tts(channel_id: str, text: str):
     """Convert text to speech and play to channel"""
@@ -230,11 +273,30 @@ async def start_audio_bridge(channel_id: str):
     except Exception as e:
         logger.error(f"Error creating audio bridge: {e}")
 
+MAX_AUDIO_FRAME_BYTES = 32000  # One second of 16 kHz, 16-bit mono PCM.
+
+
+def authorized_audio_request(websocket: WebSocket, channel_id: str) -> bool:
+    """Fail closed unless an active call and a configured bearer token match."""
+    expected = os.getenv("AUDIO_WS_TOKEN", "")
+    if len(expected.encode("utf-8")) < 32 or channel_id not in active_calls:
+        return False
+    auth = websocket.headers.get("authorization", "")
+    scheme, separator, supplied = auth.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not supplied:
+        return False
+    return hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
+
+
 @app.websocket("/ws/audio/{channel_id}")
 async def websocket_audio_endpoint(websocket: WebSocket, channel_id: str):
-    """WebSocket endpoint for real-time audio streaming"""
+    """Receive audio only from an authenticated media adapter for an active call."""
+    if not authorized_audio_request(websocket, channel_id):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     logger.info(f"Audio WebSocket connected for channel: {channel_id}")
+    close_code = 1000
     
     try:
         # Get call context
@@ -248,6 +310,14 @@ async def websocket_audio_endpoint(websocket: WebSocket, channel_id: str):
         while True:
             # Receive audio data from Asterisk
             data = await websocket.receive_bytes()
+            if channel_id not in active_calls:
+                break
+            if not data:
+                continue
+            if len(data) > MAX_AUDIO_FRAME_BYTES:
+                logger.warning("Oversized audio frame rejected")
+                close_code = 1009
+                break
             
             # Add to buffer
             audio_buffer.append(data)
@@ -260,16 +330,20 @@ async def websocket_audio_endpoint(websocket: WebSocket, channel_id: str):
                 
                 # Transcribe speech to text
                 transcript = await audio_processor.speech_to_text(combined_audio)
+                if channel_id not in active_calls:
+                    break
                 
                 if transcript:
-                    logger.info(f"User said: {transcript}")
+                    logger.info("Speech transcribed for channel %s", channel_id)
                     
                     # Process with AI engine
                     response = await ai_engine.process_conversation(
                         channel_id=channel_id,
                         user_message=transcript,
-                        context=call_context.get("context", {})
+                        context={}  # Caller identity has not been verified.
                     )
+                    if channel_id not in active_calls:
+                        break
                     
                     # Handle function calls if needed
                     if response.get("function_call"):
@@ -292,65 +366,108 @@ async def websocket_audio_endpoint(websocket: WebSocket, channel_id: str):
     except Exception as e:
         logger.error(f"WebSocket error: {e}")
     finally:
-        await websocket.close()
+        await websocket.close(code=close_code)
 
 async def handle_function_call(channel_id: str, function_call: Dict[str, Any], context: Dict[str, Any]):
     """Execute AI function calls"""
     function_name = function_call.get("name")
     arguments = function_call.get("arguments", {})
     
-    logger.info(f"Executing function: {function_name} with args: {arguments}")
+    logger.info("Executing AI function: %s", function_name)
     
     try:
+        arguments = validate_action(function_name, arguments, context.get("caller_id"))
+        caller_id = context["caller_id"].strip()
         if function_name == "create_ticket":
             # Create support ticket
             ticket_id = await db.create_ticket(
-                caller_id=context.get("caller_id"),
+                caller_id=caller_id,
                 issue=arguments.get("issue"),
                 description=arguments.get("description"),
                 priority=arguments.get("priority", "medium")
             )
+            if not ticket_id or ticket_id == "ERROR":
+                raise RuntimeError("Ticket creation failed")
             response = f"I've created ticket number {ticket_id} for your issue. Our team will resolve it shortly."
             
         elif function_name == "create_lead":
             # Create new lead
             lead_id = await db.create_lead(
                 name=arguments.get("name"),
-                phone=context.get("caller_id"),
+                phone=caller_id,
                 address=arguments.get("address"),
                 interested_plan=arguments.get("plan")
             )
-            response = f"Thank you! I've registered your interest. Our sales team will contact you soon."
+            if not lead_id:
+                raise RuntimeError("Lead creation failed")
+            response = "Thank you! I've registered your interest. Our sales team will contact you soon."
             
         elif function_name == "check_billing":
-            # Fetch billing information
-            billing_info = await db.get_billing_info(context.get("caller_id"))
-            if billing_info:
-                response = f"Your last bill was {billing_info['amount']} on {billing_info['date']}. Next due date is {billing_info['next_due']}."
-            else:
-                response = "I couldn't find billing information. Let me connect you to our accounts team."
+            # Caller ID can be spoofed and is not proof of account ownership.
+            # Do not query or disclose billing information without a verified identity.
+            response = "For billing information, please contact our accounts team to verify your identity."
                 
         elif function_name == "schedule_appointment":
             # Schedule technician visit
             appointment_id = await db.create_appointment(
-                caller_id=context.get("caller_id"),
+                caller_id=caller_id,
                 date=arguments.get("date"),
                 time_slot=arguments.get("time_slot"),
                 purpose=arguments.get("purpose")
             )
+            if not appointment_id:
+                raise RuntimeError("Appointment creation failed")
             response = f"I've scheduled your appointment for {arguments.get('date')} at {arguments.get('time_slot')}."
             
         else:
             response = "I'm processing your request. Please hold."
         
-        # Send response via TTS
-        await play_tts(channel_id, response)
-        
     except Exception as e:
-        logger.error(f"Error executing function {function_name}: {e}")
-        await play_tts(channel_id, "I encountered an error. Let me connect you to a human agent.")
+        # Validation errors can include private customer data; log only the type.
+        logger.error("Error executing AI function (%s)", type(e).__name__)
+        response = "I encountered an error. Please contact support for help."
 
-@app.get("/")
+    # A call may end while an action is running; do not recreate its history.
+    ai_engine.record_function_result(channel_id, function_name, response)
+    if channel_id in active_calls:
+        await play_tts(channel_id, response)
+
+@app.get("/health/live")
+async def liveness():
+    """Process liveness only; this does not check dependencies."""
+    return {"status": "alive"}
+
+
+@app.get("/health/ready")
+async def readiness():
+    """Check database connectivity and this worker's ARI connection."""
+    try:
+        await asyncio.wait_for(db.check_connections(), timeout=2.0)
+        database_ready = True
+    except Exception:
+        database_ready = False
+    ready = database_ready and ari_connected
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ready" if ready else "not_ready",
+                 "database": "ok" if database_ready else "unavailable",
+                 "ari": "connected" if ari_connected else "disconnected"},
+    )
+
+
+def require_operator(request: Request):
+    """Shared operator credential; fail closed if it is not configured."""
+    expected = os.getenv("OPERATOR_API_TOKEN", "")
+    if len(expected.encode("utf-8")) < 32:
+        raise HTTPException(status_code=503, detail="Operator access is not configured")
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, supplied = authorization.partition(" ")
+    if (not separator or scheme.lower() != "bearer" or not supplied or
+            not hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))):
+        raise HTTPException(status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+
+
+@app.get("/", dependencies=[Depends(require_operator)])
 async def root():
     """API health check"""
     return {
@@ -359,12 +476,15 @@ async def root():
         "active_calls": len(active_calls)
     }
 
-@app.get("/calls/active")
+@app.get("/calls/active", dependencies=[Depends(require_operator)])
 async def get_active_calls():
     """Get list of active calls"""
-    return {"active_calls": list(active_calls.values())}
+    # Do not expose internal AI context or customer records to dashboard clients.
+    fields = ("channel_id", "caller_id", "start_time", "status")
+    return {"active_calls": [{field: call.get(field) for field in fields}
+                             for call in active_calls.values()]}
 
-@app.post("/calls/{channel_id}/hangup")
+@app.post("/calls/{channel_id}/hangup", dependencies=[Depends(require_operator)])
 async def hangup_call(channel_id: str):
     """Manually hangup a call"""
     try:
@@ -377,8 +497,11 @@ async def hangup_call(channel_id: str):
                     return {"status": "success", "message": "Call hung up"}
                 else:
                     raise HTTPException(status_code=response.status, detail="Failed to hangup")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to hang up call")
+        raise HTTPException(status_code=502, detail="Unable to reach telephony service")
 
 if __name__ == "__main__":
     import uvicorn

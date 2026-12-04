@@ -12,11 +12,15 @@
     "lint:types": "tsc --noEmit",
     "check:css-vars": "node scripts/check-css-variables.js",
     "check:css-classes": "node scripts/check-css-classes.js",
-    "lint": "bun run lint:types && bun run lint:js && bun run lint:css && bun run check:css-vars && bun run check:css-classes"
+    "lint": "bun run lint:types && bun run lint:js && bun run lint:css && bun run check:css-vars && bun run check:css-classes",
+    "test": "vitest run --environment jsdom"
   },
   "devDependencies": {
+    "@testing-library/react": "^16.3.0",
+    "jsdom": "^26.1.0",
     "typescript": "~5.9.3",
-    "vite": "^7.2.4"
+    "vite": "^7.2.4",
+    "vitest": "^3.2.4"
   },
   "dependencies": {
     "@blinkdotnew/sdk": "2.3.4",
@@ -66,7 +70,7 @@
     "react-day-picker": "^9.13.0",
     "react-hook-form": "^7.69.0",
     "react-hot-toast": "^2.6.0",
-    "react-resizable-panels": "^4.2.0",
+    "react-resizable-panels": "^2.1.9",
     "react-responsive": "^10.0.1",
     "react-router-dom": "^7.12.0",
     "recharts": "2.15.4",

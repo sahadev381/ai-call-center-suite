@@ -1,16 +1,12 @@
 """
 AI Engine - OpenAI GPT-4 with Function Calling
 """
-import openai
-import os
+from openai import AsyncOpenAI
 import logging
 from typing import Dict, Any, Optional, List
 import json
 
 logger = logging.getLogger(__name__)
-
-# OpenAI API configuration
-openai.api_key = os.getenv("OPENAI_API_KEY")
 
 class AIEngine:
     def __init__(self):
@@ -66,7 +62,7 @@ class AIEngine:
             },
             {
                 "name": "check_billing",
-                "description": "Retrieve billing information, due dates, and payment status for the customer",
+                "description": "Direct the caller to the accounts team for identity verification before discussing billing",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -117,43 +113,19 @@ class AIEngine:
             if channel_id not in self.conversations:
                 self.conversations[channel_id] = []
                 
-                # Add system prompt based on user type
-                user_type = context.get("user_type", "new_lead")
-                user_info = context.get("user_info", {})
-                
-                if user_type == "existing":
-                    system_prompt = f"""You are a helpful AI assistant for an ISP call center in India. 
-You are speaking with an existing customer:
-- Name: {user_info.get('name')}
-- Plan: {user_info.get('plan')}
-- Status: {user_info.get('status')}
-
-Your role:
-1. Help with technical support issues (slow internet, connection problems)
-2. Answer billing and account questions
-3. Schedule technician appointments
-4. Be polite and speak in a friendly, professional manner
-5. Use "Namaste" for greetings
-6. Keep responses concise and under 30 words
-
-When customer reports an issue, create a ticket immediately.
-When customer asks about billing, check their billing information.
-When customer needs technician visit, schedule an appointment.
+                # Caller ID is unverified: do not inject customer records or
+                # disclose whether the caller matched an account.
+                system_prompt = """You are a helpful AI assistant for an ISP call center.
+The caller's identity is not verified. Do not assume whether they are an existing customer.
+Do not disclose customer account information or infer identity from caller ID.
+Help with technical support and explain general services without inventing plan details.
+For billing and account questions, direct callers to the accounts team for identity verification.
+Never invent or disclose billing details. Keep responses friendly and concise.
+When the caller requests support, create a ticket with their details.
+When the caller asks to be contacted about a new service, create a lead with their details.
+When the caller requests a technician visit, schedule an appointment.
 """
-                else:
-                    system_prompt = """You are a helpful AI assistant for an ISP call center in India.
-You are speaking with a potential new customer.
 
-Your role:
-1. Welcome them warmly with "Namaste"
-2. Explain available internet plans (ask what speed they need)
-3. Collect their name and address for follow-up
-4. Register them as a lead
-5. Keep responses friendly and concise (under 30 words)
-
-When they show interest, create a lead with their details.
-"""
-                
                 self.conversations[channel_id].append({
                     "role": "system",
                     "content": system_prompt
@@ -166,16 +138,17 @@ When they show interest, create a lead with their details.
             })
             
             # Call OpenAI API with function calling
-            response = await openai.ChatCompletion.acreate(
-                model=self.model,
-                messages=self.conversations[channel_id],
-                functions=self.functions,
-                function_call="auto",
-                temperature=0.7,
-                max_tokens=150
-            )
-            
-            message = response.choices[0].message
+            async with AsyncOpenAI() as client:
+                response = await client.chat.completions.create(
+                    model=self.model,
+                    messages=self.conversations[channel_id],
+                    functions=self.functions,
+                    function_call="auto",
+                    temperature=0.7,
+                    max_tokens=150
+                )
+
+            message = response.choices[0].message.model_dump(exclude_none=True)
             
             # Check if AI wants to call a function
             if message.get("function_call"):
@@ -183,7 +156,7 @@ When they show interest, create a lead with their details.
                 function_name = function_call["name"]
                 function_args = json.loads(function_call["arguments"])
                 
-                logger.info(f"AI requested function: {function_name} with args: {function_args}")
+                logger.info("AI requested function: %s", function_name)
                 
                 # Add function call to history
                 self.conversations[channel_id].append({
@@ -212,11 +185,7 @@ When they show interest, create a lead with their details.
                 "content": assistant_message
             })
             
-            # Trim history if too long (keep last 10 messages + system)
-            if len(self.conversations[channel_id]) > 21:
-                self.conversations[channel_id] = [
-                    self.conversations[channel_id][0]  # Keep system prompt
-                ] + self.conversations[channel_id][-20:]
+            self._trim_conversation(channel_id)
             
             return {
                 "message": assistant_message,
@@ -226,7 +195,7 @@ When they show interest, create a lead with their details.
         except Exception as e:
             logger.error(f"Error in AI conversation: {e}")
             return {
-                "message": "I apologize, I'm having trouble processing that. Let me connect you to a human agent.",
+                "message": "I apologize, I'm having trouble processing that. Please contact support for help.",
                 "function_call": None
             }
     
@@ -237,12 +206,13 @@ When they show interest, create a lead with their details.
         """
         try:
             # Use OpenAI TTS (you can also use ElevenLabs)
-            response = await openai.Audio.acreate(
-                model="tts-1",  # or "tts-1-hd" for higher quality
-                voice="nova",   # alloy, echo, fable, onyx, nova, shimmer
-                input=text,
-                response_format="wav"
-            )
+            async with AsyncOpenAI() as client:
+                response = await client.audio.speech.create(
+                    model="tts-1",
+                    voice="nova",
+                    input=text,
+                    response_format="wav"
+                )
             
             return response.content
             
@@ -250,6 +220,26 @@ When they show interest, create a lead with their details.
             logger.error(f"Error in TTS: {e}")
             return b""
     
+    def _trim_conversation(self, channel_id: str):
+        history = self.conversations.get(channel_id)
+        if history and len(history) > 21:
+            recent = history[-20:]
+            # Never leave a function result without its preceding function call.
+            if recent[0].get("role") == "function":
+                recent = recent[1:]
+            self.conversations[channel_id] = [history[0]] + recent
+
+    def record_function_result(self, channel_id: str, function_name: str, result: str):
+        """Complete a pending function call without recreating ended sessions."""
+        history = self.conversations.get(channel_id)
+        if not history:
+            return
+        last = history[-1]
+        if last.get("role") != "assistant" or last.get("function_call", {}).get("name") != function_name:
+            return
+        history.append({"role": "function", "name": function_name, "content": result})
+        self._trim_conversation(channel_id)
+
     def clear_conversation(self, channel_id: str):
         """Clear conversation history for a channel"""
         if channel_id in self.conversations:
